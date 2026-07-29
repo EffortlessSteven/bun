@@ -161,6 +161,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     fn e_identifier(p: &mut Self, e: &mut Expr, in_: ExprIn) {
+        // The substitution revisit re-enters with an already-resolved `Ref`.
+        // `find_symbol` below only looks in `scope.members`, so a symbol that
+        // lives only in `scope.generated` (e.g. a React Compiler outlined
+        // function) would be re-bound to a fresh `Unbound` and the renamer
+        // would lose the link to its declaration.
+        if p.is_revisit_for_substitution {
+            return;
+        }
         let expr = *e;
         let mut e_ = expr
             .data
@@ -244,7 +252,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 p.commonjs_module_exports_assigned_deoptimized = true;
             }
 
-            p.symbols[result.r#ref.inner_index() as usize].has_been_assigned_to = true;
+            p.symbols[result.r#ref.inner_index() as usize].set_has_been_assigned_to(true);
         }
 
         let mut original_name: Option<&[u8]> = None;
@@ -478,6 +486,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             } else {
                                 E::CallUnwrap::Never
                             },
+                            was_jsx_element: true,
                             close_paren_loc: e_.close_tag_loc,
                             ..Default::default()
                         },
@@ -812,7 +821,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             loc: expr.loc,
             in_,
             left_in: ExprIn::default(),
-            is_stmt_expr: false,
         };
 
         // Everything uses a single stack to reduce allocation overhead. This stack
@@ -861,7 +869,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 loc: left.loc,
                 in_: left_in,
                 left_in: ExprIn::default(),
-                is_stmt_expr: false,
             };
         }
 
@@ -911,14 +918,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
         }
 
-        let has_chain_parent = e_.optional_chain == Some(js_ast::OptionalChain::Continuation);
-        p.visit_expr_in_out(
-            &mut e_.target,
-            ExprIn {
-                has_chain_parent,
-                ..Default::default()
-            },
-        );
+        p.visit_expr_in_out(&mut e_.target, ExprIn::default());
 
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
@@ -1035,19 +1035,21 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         // like .e_import_identifier tracking works
                         // Reminder that this can only be done after
                         // `target` is visited.
-                        if let Some(rewrite) = p.maybe_rewrite_property_access(
-                            expr.loc,
-                            e_.target,
-                            s.data.slice(),
-                            unwrapped.loc,
-                            IdentifierOpts::default()
-                                .with_is_call_target(is_call_target)
-                                // .is_template_tag = is_template_tag,
-                                .with_is_delete_target(is_delete_target)
-                                .with_assign_target(in_.assign_target),
-                        ) {
-                            *e = rewrite;
-                            return;
+                        if e_.optional_chain.is_none() {
+                            if let Some(rewrite) = p.maybe_rewrite_property_access(
+                                expr.loc,
+                                e_.target,
+                                s.data.slice(),
+                                unwrapped.loc,
+                                IdentifierOpts::default()
+                                    .with_is_call_target(is_call_target)
+                                    // .is_template_tag = is_template_tag,
+                                    .with_is_delete_target(is_delete_target)
+                                    .with_assign_target(in_.assign_target),
+                            ) {
+                                *e = rewrite;
+                                return;
+                            }
                         }
                     }
                 }
@@ -1059,9 +1061,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         if p.options.features.minify_syntax {
             if let Some(number) = index.data.as_e_number() {
-                if number.value >= 0.0
-                    && number.value < (usize::MAX as f64)
-                    && number.value % 1.0 == 0.0
+                if number.value() >= 0.0
+                    && number.value() < (usize::MAX as f64)
+                    && number.value() % 1.0 == 0.0
                 {
                     // "foo"[2] -> "o"
                     if let Some(str_) = target.data.as_e_string() {
@@ -1072,9 +1074,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 .e_number()
                                 .expect("infallible: variant checked")
                                 .to_usize();
-                            if cfg!(debug_assertions) {
-                                debug_assert!(strings::is_all_ascii(&literal));
-                            }
+                            debug_assert!(strings::is_all_ascii(&literal));
                             if num < literal.len() {
                                 *e = p.new_expr(
                                     E::String {
@@ -1088,7 +1088,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         }
                     } else if let Some(array) = target.data.as_e_array() {
                         // [x][0] -> x
-                        if array.items.len_u32() == 1 && number.value == 0.0 {
+                        if array.items.len_u32() == 1 && number.value() == 0.0 {
                             let inlined = *array.items.at(0);
                             if inlined.can_be_inlined_from_property_access() {
                                 *e = inlined;
@@ -1097,7 +1097,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         }
 
                         // ['a', 'b', 'c'][1] -> 'b'
-                        let int: usize = number.value as usize;
+                        let int: usize = number.value() as usize;
                         if int < array.items.len_u32() as usize
                             && p.expr_can_be_removed_if_unused(&target)
                         {
@@ -1107,9 +1107,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 *e = p.new_expr(E::Undefined {}, inlined.loc);
                                 return;
                             }
-                            if cfg!(debug_assertions) {
-                                debug_assert!(inlined.can_be_inlined_from_property_access());
-                            }
+                            debug_assert!(inlined.can_be_inlined_from_property_access());
                             *e = inlined;
                             return;
                         }
@@ -1122,7 +1120,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // though this is a run-time error, we make it a compile-time error when
         // bundling because scope hoisting means these will no longer be run-time
         // errors.
-        if (in_.assign_target != js_ast::AssignTarget::None || is_delete_target)
+        if p.options.bundle
+            && (in_.assign_target != js_ast::AssignTarget::None || is_delete_target)
             && matches!(e_.target.data.tag(), Tag::EIdentifier)
             && p.symbols[e_
                 .target
@@ -1221,13 +1220,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
             Op::UnDelete => {
-                p.visit_expr_in_out(
-                    &mut e_.value,
-                    ExprIn {
-                        has_chain_parent: true,
-                        ..Default::default()
-                    },
-                );
+                p.visit_expr_in_out(&mut e_.value, ExprIn::default());
             }
             _ => {
                 let assign_target = Op::unary_assign_target(e_.op);
@@ -1247,7 +1240,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         }
 
                         let side_effects = SideEffects::to_boolean(p, &e_.value.data);
-                        if side_effects.ok {
+                        if side_effects.ok
+                            && (side_effects.side_effects == SideEffects::NoSideEffects
+                                || p.expr_can_be_removed_if_unused(&e_.value))
+                        {
                             *e = p.new_expr(
                                 E::Boolean {
                                     value: !side_effects.value,
@@ -1273,9 +1269,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         if p.should_fold_typescript_constant_expressions {
                             if let Some(value) = SideEffects::to_number(&e_.value.data) {
                                 *e = p.new_expr(
-                                    E::Number {
-                                        value: f64::from(!float_to_int32(value)),
-                                    },
+                                    E::Number::new(f64::from(!float_to_int32(value))),
                                     expr.loc,
                                 );
                                 return;
@@ -1290,13 +1284,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                     Op::UnPos => {
                         if let Some(num) = SideEffects::to_number(&e_.value.data) {
-                            *e = p.new_expr(E::Number { value: num }, expr.loc);
+                            *e = p.new_expr(E::Number::new(num), expr.loc);
                             return;
                         }
                     }
                     Op::UnNeg => {
                         if let Some(num) = SideEffects::to_number(&e_.value.data) {
-                            *e = p.new_expr(E::Number { value: -num }, expr.loc);
+                            *e = p.new_expr(E::Number::new(-num), expr.loc);
                             return;
                         }
                     }
@@ -1471,12 +1465,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
-        p.visit_expr(&mut e_.test_);
+        p.visit_expr(&mut e_.test);
         p.in_branch_condition = prev_in_branch;
 
-        e_.test_ = SideEffects::simplify_boolean(p, e_.test_);
+        e_.test = SideEffects::simplify_boolean(p, e_.test);
 
-        let side_effects = SideEffects::to_boolean(p, &e_.test_.data);
+        let side_effects = SideEffects::to_boolean(p, &e_.test.data);
 
         if !side_effects.ok {
             p.visit_expr(&mut e_.yes);
@@ -1492,8 +1486,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 p.is_control_flow_dead = old;
 
                 if side_effects.side_effects == SideEffects::CouldHaveSideEffects {
-                    *e = SideEffects::simplify_unused_expr(p, e_.test_)
-                        .unwrap_or_else(|| p.new_expr(E::Missing {}, e_.test_.loc))
+                    *e = SideEffects::simplify_unused_expr(p, e_.test)
+                        .unwrap_or_else(|| p.new_expr(E::Missing {}, e_.test.loc))
                         .join_with_comma(e_.yes);
                     return;
                 }
@@ -1503,7 +1497,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 // "(1 ? this.fn : 2)()" => "(0, this.fn)()"
                 if is_call_target && e_.yes.has_value_for_this_in_call() {
                     *e = p
-                        .new_expr(E::Number { value: 0.0 }, e_.test_.loc)
+                        .new_expr(E::Number::new(0.0), e_.test.loc)
                         .join_with_comma(e_.yes);
                     return;
                 }
@@ -1520,8 +1514,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                 // "(a, false) ? b : c" => "a, c"
                 if side_effects.side_effects == SideEffects::CouldHaveSideEffects {
-                    *e = SideEffects::simplify_unused_expr(p, e_.test_)
-                        .unwrap_or_else(|| p.new_expr(E::Missing {}, e_.test_.loc))
+                    *e = SideEffects::simplify_unused_expr(p, e_.test)
+                        .unwrap_or_else(|| p.new_expr(E::Missing {}, e_.test.loc))
                         .join_with_comma(e_.no);
                     return;
                 }
@@ -1531,7 +1525,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 // "(1 ? this.fn : 2)()" => "(0, this.fn)()"
                 if is_call_target && e_.no.has_value_for_this_in_call() {
                     *e = p
-                        .new_expr(E::Number { value: 0.0 }, e_.test_.loc)
+                        .new_expr(E::Number::new(0.0), e_.test.loc)
                         .join_with_comma(e_.no);
                     return;
                 }
@@ -1678,9 +1672,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         .data
                         .e_string()
                         .expect("infallible: variant checked")
-                        .data
-                        == b"__proto__"
-                // __proto__ is utf8, assume it lives in refs
+                        .eql_comptime(b"__proto__")
                 {
                     if has_proto {
                         let r = js_lexer::range_of_identifier(p.source, key.loc);
@@ -1861,11 +1853,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         };
 
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
-        let has_chain_parent = e_.optional_chain == Some(js_ast::OptionalChain::Continuation);
         p.visit_expr_in_out(
             &mut e_.target,
             ExprIn {
-                has_chain_parent,
                 property_access_for_method_call_maybe_should_replace_with_undefined: true,
                 ..Default::default()
             },
@@ -2208,21 +2198,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         name,
                     ) {
                     Ok(r) => r,
-                    Err(err) => {
-                        if err == bun_core::err!("MacroFailed") {
-                            if p.log().msgs.len() == start_error_count {
-                                p.log().add_error(
-                                    Some(p.source),
-                                    expr.loc,
-                                    b"macro threw exception",
-                                );
-                            }
-                        } else {
-                            p.log().add_error_fmt(
-                                Some(p.source),
-                                expr.loc,
-                                format_args!("\"{}\" error in macro", err.name()),
-                            );
+                    Err(_) => {
+                        if p.log().msgs.len() == start_error_count {
+                            p.log()
+                                .add_error(Some(p.source), expr.loc, b"macro threw exception");
                         }
                         return;
                     }
@@ -2315,16 +2294,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         let str_ = target_str.data;
                         let arg1 = e_.args.at(0).unwrap_inlined();
                         if let Data::ENumber(n) = &arg1.data {
-                            let float = n.value;
+                            let float = n.value();
                             if float % 1.0 == 0.0 && float < (str_.len() as f64) && float >= 0.0 {
                                 let char_ = str_[float as usize];
                                 if char_ < 0x80 {
-                                    *e = p.new_expr(
-                                        E::Number {
-                                            value: f64::from(char_),
-                                        },
-                                        expr.loc,
-                                    );
+                                    *e = p.new_expr(E::Number::new(f64::from(char_)), expr.loc);
                                     return;
                                 }
                             }
@@ -2451,7 +2425,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // The struct is `Copy`, so save/restore is a plain copy.
         let old_fn_or_arrow_data = p.fn_or_arrow_data_visit;
         p.fn_or_arrow_data_visit = FnOrArrowDataVisit {
-            is_arrow: true,
             is_async: e_.is_async,
             ..Default::default()
         };
@@ -2493,8 +2466,39 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             kind: crate::parser::StmtsKind::FnBody,
             ..Default::default()
         };
+        let rc_binding = p.react_compiler_candidate_name.take();
+        if rc_binding.is_some() {
+            let mut flags = bun_ast::flags::FUNCTION_NONE;
+            if e_.is_async {
+                flags |= bun_ast::flags::Function::IsAsync;
+            }
+            if e_.has_rest_arg {
+                flags |= bun_ast::flags::Function::HasRestArg;
+            }
+            if e_.has_react_hooks_suppression {
+                flags |= bun_ast::flags::Function::HasReactHooksSuppression;
+            }
+            p.react_compiler_pending = Some(bun_react_compiler::PendingCompile {
+                args: e_.args,
+                flags,
+                body_loc: e_.body.loc,
+                args_loc: e_.body.loc,
+                binding: rc_binding,
+                in_react_hoc: core::mem::take(&mut p.react_compiler_in_react_hoc),
+            });
+        }
         p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts)
             .expect("unreachable");
+        p.react_compiler_pending = None;
+        if let Some(result) = p.react_compiler_result.take() {
+            e_.args = result.args;
+            e_.is_async = result.flags.contains(bun_ast::flags::Function::IsAsync);
+            e_.has_rest_arg = result.flags.contains(bun_ast::flags::Function::HasRestArg);
+            e_.prefer_expr = false;
+            if let Some(b) = rc_binding.filter(|r| *r != js_ast::Ref::NONE) {
+                p.record_usage(b);
+            }
+        }
         p.pop_scope();
         p.pop_scope();
 
@@ -2574,8 +2578,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // SAFETY: current_scope is a live arena ptr while the parser exists.
             && !p.current_scope().contains_direct_eval
             && e_.func.name.is_some()
-            && e_.func.name.unwrap().ref_.is_some()
-            && p.symbols[e_.func.name.unwrap().ref_.expect("infallible: ref bound").inner_index() as usize]
+            && !e_.func.name.unwrap().ref_.is_empty()
+            && p.symbols[e_.func.name.unwrap().ref_.inner_index() as usize]
                 .use_count_estimate
                 == 0
         {
@@ -2601,7 +2605,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             final_expr = p.keep_expr_symbol_name(
                 final_expr,
                 // SAFETY: original_name is arena-owned, valid for 'a.
-                p.symbols[name.ref_.expect("infallible: ref bound").inner_index() as usize]
+                p.symbols[name.ref_.inner_index() as usize]
                     .original_name
                     .slice(),
             );
@@ -2643,8 +2647,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // SAFETY: current_scope is a live arena ptr while the parser exists.
             && !p.current_scope().contains_direct_eval
             && e_.class_name.is_some()
-            && e_.class_name.unwrap().ref_.is_some()
-            && p.symbols[e_.class_name.unwrap().ref_.expect("infallible: ref bound").inner_index() as usize]
+            && !e_.class_name.unwrap().ref_.is_empty()
+            && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize]
                 .use_count_estimate
                 == 0
         {
